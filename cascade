@@ -15,8 +15,8 @@ import tarfile
 
 ROOT = Path(__file__).resolve().parent
 SCRIPTS = ROOT / "scripts"
-ROLES = ("first", "second")
-PORTS = {"first": 51820, "second": 51821}
+ROLES = ("entry", "exit")
+PORTS = {"entry": 51820, "exit": 51821}
 IMAGE = "wg-cascade:local"
 
 
@@ -48,12 +48,20 @@ def load_config(path):
     config["countries"] = sorted({code.lower() for code in countries})
     for role in ROLES:
         host = config[role]
-        require(re.fullmatch(r"(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?[a-zA-Z0-9][a-zA-Z0-9.-]*",
-                             host["ssh"]), "Invalid SSH target")
-        require(type(host["sudo"]) is bool, "Expected boolean sudo")
-    require(config["first"]["ssh"] != config["second"]["ssh"], "Expected distinct SSH targets")
-    require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]*", config["second"]["endpoint"]),
-            "Expected an IPv4 address or hostname for second.endpoint")
+        require(isinstance(host, dict) and set(host) == {"username", "host_public_ip", "sudo"},
+                f"Expected username, host_public_ip and sudo in {role}")
+        require(isinstance(host["username"], str) and
+                re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", host["username"]),
+                f"Invalid SSH username in {role}.username")
+        address = host["host_public_ip"]
+        require(isinstance(address, str), f"Expected an IPv4 string for {role}.host_public_ip")
+        try:
+            host["host_public_ip"] = str(ipaddress.IPv4Address(address))
+        except ipaddress.AddressValueError:
+            raise ValueError(f"Invalid IPv4 address in {role}.host_public_ip") from None
+        require(type(host["sudo"]) is bool, f"Expected boolean {role}.sudo")
+    require(config["entry"]["host_public_ip"] != config["exit"]["host_public_ip"],
+            "Expected distinct VPS IPv4 addresses")
     clients = ipaddress.IPv4Network(config["client_subnet"])
     link = ipaddress.IPv4Network(config["link_subnet"])
     require(clients.prefixlen <= 29 and link.prefixlen == 30 and not clients.overlaps(link),
@@ -64,6 +72,9 @@ def load_config(path):
     keys = set()
     require(isinstance(config["clients"], list) and config["clients"], "Add at least one client")
     for client in config["clients"]:
+        description = client.get("description", "")
+        require(isinstance(description, str) and description.isprintable(),
+                "Expected a single-line client description")
         values = client["address"]
         if isinstance(values, str):
             values = [values]
@@ -86,7 +97,8 @@ def remote(config, role, command, data=None, capture=False):
     host = config[role]
     prefix = "sudo -n " if host["sudo"] else ""
     target = prefix + "sh -c " + shlex.quote(command)
-    args = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host["ssh"], target]
+    destination = f"{host['username']}@{host['host_public_ip']}"
+    args = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", destination, target]
     result = subprocess.run(args, input=data, stdout=subprocess.PIPE if capture else None,
                             check=True)
     if capture:
@@ -133,8 +145,11 @@ def interface(address, port=None):
     return lines
 
 
-def peer(public_key, allowed, psk=None):
-    lines = ["", "[Peer]", f"PublicKey = {public_key}", f"AllowedIPs = {allowed}"]
+def peer(public_key, allowed, psk=None, description=""):
+    lines = [""]
+    if description.strip():
+        lines.append(f"# {description.strip()}")
+    lines.extend(["[Peer]", f"PublicKey = {public_key}", f"AllowedIPs = {allowed}"])
     if psk:
         lines.append(f"PresharedKey = {psk}")
     return lines
@@ -143,37 +158,40 @@ def peer(public_key, allowed, psk=None):
 def render(config, role, other_key):
     subnet = config["client_subnet"]
     link = config["link_subnet"]
-    first, second = link.hosts()
+    entry_ip, exit_ip = link.hosts()
     nat = f"iptables -t nat -A POSTROUTING -s {subnet} -o eth0 -j MASQUERADE"
     firewall = ["iptables -P FORWARD DROP", *forwarding("%i", "eth0", subnet), nat]
-    if role == "second":
-        exit_config = interface(f"{second}/30", PORTS[role]) + hooks(firewall)
-        exit_config += peer(other_key, f"{first}/32, {subnet}")
+    if role == "exit":
+        exit_config = interface(f"{exit_ip}/30", PORTS[role]) + hooks(firewall)
+        exit_config += peer(other_key, f"{entry_ip}/32, {subnet}")
         return {"10-exit.conf": "\n".join(exit_config) + "\n"}
 
-    outbound = interface(f"{first}/30") + ["Table = off"]
+    outbound = interface(f"{entry_ip}/30") + ["Table = off"]
     outbound += peer(other_key, "0.0.0.0/0")
-    outbound += [f"Endpoint = {config['second']['endpoint']}:{PORTS['second']}",
+    outbound += [f"Endpoint = {config['exit']['host_public_ip']}:{PORTS['exit']}",
                  "PersistentKeepalive = 25"]
     inbound = interface(f"{subnet.network_address + 1}/{subnet.prefixlen}", PORTS[role])
     mark = "0x40000000/0x40000000"
     match = ("iptables -t mangle -A PREROUTING -i %i -m set "
              f"--match-set wg_direct_v4 dst -j MARK --set-xmark {mark}")
+    local = f"ip -4 rule add pref 9980 iif %i to {config['entry']['host_public_ip']}/32 lookup main"
     direct = f"ip -4 rule add pref 9990 iif %i fwmark {mark} lookup main"
     cascade = "ip -4 rule add pref 10000 iif %i lookup 51820"
     route = "ip -4 route replace default dev 10-out table 51820"
     inbound += hooks(firewall + forwarding("%i", "10-out", subnet))
     inbound += ["PostUp = /usr/local/sbin/refresh-ipset startup",
                 "PostUp = " + route, "PostUp = " + match,
-                "PostUp = " + direct, "PostUp = " + cascade,
+                "PostUp = " + local, "PostUp = " + direct, "PostUp = " + cascade,
                 "PostDown = " + cascade.replace(" add ", " del "),
                 "PostDown = " + direct.replace(" add ", " del "),
+                "PostDown = " + local.replace(" add ", " del "),
                 "PostDown = " + match.replace(" -A ", " -D "),
                 "PostDown = " + route.replace(" replace ", " del "),
                 "PostDown = ipset destroy wg_direct_v4"]
     for client in config["clients"]:
         allowed = ", ".join(f"{address}/32" for address in client["address"])
-        inbound += peer(client["public_key"], allowed, client.get("preshared_key"))
+        inbound += peer(client["public_key"], allowed, client.get("preshared_key"),
+                        description=client.get("description", ""))
     return {"10-out.conf": "\n".join(outbound) + "\n",
             "20-in.conf": "\n".join(inbound) + "\n",
             "config/country": "\n".join(config["countries"]) + "\n",
@@ -181,7 +199,7 @@ def render(config, role, other_key):
 
 
 def deploy(config, role):
-    other = "second" if role == "first" else "first"
+    other = "exit" if role == "entry" else "entry"
     public = key(remote(config, other, "cat /opt/wg-cascade/link.pub", capture=True))
     files = render(config, role, public)
     files["start.sh"] = (SCRIPTS / "start.sh").read_text().replace("@port@", str(PORTS[role]))
@@ -197,7 +215,7 @@ def status(config, role):
         iptables -t nat -S POSTROUTING
         wg show all latest-handshakes | cut -f1,3
     '"""
-    if role == "first":
+    if role == "entry":
         command += """
 docker exec wg-cascade sh -ec '
     cat /config/country
@@ -217,12 +235,14 @@ def main():
     config = load_config(args.config)
     if args.action == "check":
         print(f"Config OK: {len(config['clients'])} clients, countries {', '.join(config['countries'])}")
+        for role in ROLES:
+            print(f"{role}.host_public_ip: {config[role]['host_public_ip']}")
         return
     if args.action == "refresh":
-        require(args.role != "second", "Only the first server has a country set")
-        remote(config, "first", "docker exec wg-cascade refresh-ipset")
+        require(args.role != "exit", "Only the entry server has a country set")
+        remote(config, "entry", "docker exec wg-cascade refresh-ipset")
         return
-    roles = ("second", "first") if args.role == "all" else (args.role,)
+    roles = ("exit", "entry") if args.role == "all" else (args.role,)
     for role in roles:
         print(f"{args.action}: {role}", flush=True)
         {"build": build, "deploy": deploy, "status": status}[args.action](config, role)

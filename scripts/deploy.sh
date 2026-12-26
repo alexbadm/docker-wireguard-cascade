@@ -44,7 +44,7 @@ docker run --rm --cap-add NET_ADMIN --entrypoint /bin/sh \
     '
 
 case "$role" in
-    first|second) ;;
+    entry|exit) ;;
     *) exit 1 ;;
 esac
 backup=$(mktemp -d "$PWD/backup.XXXXXX")
@@ -52,7 +52,7 @@ old="wg-cascade-${backup##*.}"
 printf '%s\n' "$image" > "$stage/image"
 mv "$stage/start.sh" "$stage/launch"
 chmod 700 "$stage/launch"
-if [ "$role" = first ]; then
+if [ "$role" = entry ]; then
     systemctl is-active --quiet cron
 fi
 
@@ -92,11 +92,12 @@ mv "$stage/launch" start.sh
 touch "$backup/new-container"
 ./start.sh
 ready() {
-    if [ "$role" = first ]; then
+    if [ "$role" = entry ]; then
         docker exec wg-cascade sh -ec '
             wg show 10-out listen-port >/dev/null
             wg show 20-in listen-port >/dev/null
             ipset list -n | grep -Fxq wg_direct_v4
+            ip -4 rule show | grep -q "9980:.*lookup main"
             ip -4 rule show | grep -q "10000:.*lookup 51820"
         '
     else
@@ -108,7 +109,7 @@ ready() {
 }
 for attempt in $(seq 1 30); do
     if ready 2>/dev/null; then
-        if [ "$role" = first ]; then
+        if [ "$role" = entry ]; then
             install -m 644 "$stage/cron" /etc/cron.d/wg-cascade
         fi
         echo "Running. Previous container: $old; backup: $backup"

@@ -2,18 +2,20 @@
   "countries": [],
   "client_subnet": "",
   "link_subnet": "",
-  "first": {
-    "ssh": "",
+  "entry": {
+    "username": "",
+    "host_public_ip": "",
     "sudo": true
   },
-  "second": {
-    "ssh": "",
-    "sudo": false,
-    "endpoint": ""
+  "exit": {
+    "username": "",
+    "host_public_ip": "",
+    "sudo": false
   },
   "clients": [
     {
       "address": "",
+      "description": "",
       "public_key": ""
     }
   ]
