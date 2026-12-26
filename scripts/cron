@@ -1,0 +1,3 @@
+SHELL=/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+15 3 * * * root docker exec wg-cascade refresh-ipset >> /var/log/wg-cascade-refresh.log 2>&1

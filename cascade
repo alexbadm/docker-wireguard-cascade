@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""Manage the two WireGuard hosts over SSH without copying server private keys."""
+import argparse
+import base64
+import binascii
+import io
+import ipaddress
+import json
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import tarfile
+
+ROOT = Path(__file__).resolve().parent
+SCRIPTS = ROOT / "scripts"
+ROLES = ("first", "second")
+PORTS = {"first": 51820, "second": 51821}
+IMAGE = "wg-cascade:local"
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def key(value):
+    require(isinstance(value, str) and len(value) == 44, "Invalid WireGuard key")
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except binascii.Error:
+        raise ValueError("Invalid WireGuard key") from None
+    require(len(raw) == 32 and any(raw) and base64.b64encode(raw).decode() == value,
+            "Invalid WireGuard key")
+    return value
+
+
+def load_config(path):
+    require(path.stat().st_mode & 0o077 == 0, "Run chmod 600 on the local config")
+    config = json.loads(path.read_text())
+    require("country" not in config, "Use countries instead of country")
+    countries = config.get("countries")
+    require(isinstance(countries, list) and countries, "Expected a non-empty list of countries")
+    for code in countries:
+        require(isinstance(code, str) and re.fullmatch("[a-zA-Z]{2}", code),
+                "Expected two-letter country codes")
+    config["countries"] = sorted({code.lower() for code in countries})
+    for role in ROLES:
+        host = config[role]
+        require(re.fullmatch(r"(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?[a-zA-Z0-9][a-zA-Z0-9.-]*",
+                             host["ssh"]), "Invalid SSH target")
+        require(type(host["sudo"]) is bool, "Expected boolean sudo")
+    require(config["first"]["ssh"] != config["second"]["ssh"], "Expected distinct SSH targets")
+    require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]*", config["second"]["endpoint"]),
+            "Expected an IPv4 address or hostname for second.endpoint")
+    clients = ipaddress.IPv4Network(config["client_subnet"])
+    link = ipaddress.IPv4Network(config["link_subnet"])
+    require(clients.prefixlen <= 29 and link.prefixlen == 30 and not clients.overlaps(link),
+            "Use separate client and /30 link networks")
+    config["client_subnet"] = clients
+    config["link_subnet"] = link
+    addresses = {clients.network_address, clients.broadcast_address, clients.network_address + 1}
+    keys = set()
+    require(isinstance(config["clients"], list) and config["clients"], "Add at least one client")
+    for client in config["clients"]:
+        values = client["address"]
+        if isinstance(values, str):
+            values = [values]
+        require(isinstance(values, list) and values, "Expected one or more client addresses")
+        for value in values:
+            require(isinstance(value, str), "Expected an IPv4 address string")
+            address = ipaddress.IPv4Address(value)
+            require(address in clients and address not in addresses, "Invalid or duplicate client address")
+            addresses.add(address)
+        client["address"] = values
+        public = key(client["public_key"])
+        require(public not in keys, "Duplicate client public key")
+        keys.add(public)
+        if "preshared_key" in client:
+            key(client["preshared_key"])
+    return config
+
+
+def remote(config, role, command, data=None, capture=False):
+    host = config[role]
+    prefix = "sudo -n " if host["sudo"] else ""
+    target = prefix + "sh -c " + shlex.quote(command)
+    args = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host["ssh"], target]
+    result = subprocess.run(args, input=data, stdout=subprocess.PIPE if capture else None,
+                            check=True)
+    if capture:
+        return result.stdout.decode().strip()
+
+
+def archive(files):
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w") as tar:
+        for name, value in files.items():
+            data = value.encode()
+            item = tarfile.TarInfo(name)
+            item.size = len(data)
+            item.mode = 0o600
+            tar.addfile(item, io.BytesIO(data))
+    return stream.getvalue()
+
+
+def build(config, role):
+    files = {name: (ROOT / name).read_text() for name in ("Dockerfile", "scripts/refresh.sh")}
+    remote(config, role, "docker build -t " + IMAGE + " -", archive(files))
+
+
+def forwarding(interface, output, subnet):
+    return [
+        f"iptables -A FORWARD -i {interface} -o {output} -s {subnet} -j ACCEPT",
+        f"iptables -A FORWARD -i {output} -o {interface} -d {subnet} "
+        "-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
+    ]
+
+
+def hooks(commands):
+    lines = ["PostUp = " + command for command in commands]
+    for command in reversed(commands):
+        if " -A " in command:
+            lines.append("PostDown = " + command.replace(" -A ", " -D ", 1))
+    return lines
+
+
+def interface(address, port=None):
+    lines = ["[Interface]", "PrivateKey = @server@", f"Address = {address}", "MTU = 1420"]
+    if port:
+        lines.append(f"ListenPort = {port}")
+    return lines
+
+
+def peer(public_key, allowed, psk=None):
+    lines = ["", "[Peer]", f"PublicKey = {public_key}", f"AllowedIPs = {allowed}"]
+    if psk:
+        lines.append(f"PresharedKey = {psk}")
+    return lines
+
+
+def render(config, role, other_key):
+    subnet = config["client_subnet"]
+    link = config["link_subnet"]
+    first, second = link.hosts()
+    nat = f"iptables -t nat -A POSTROUTING -s {subnet} -o eth0 -j MASQUERADE"
+    firewall = ["iptables -P FORWARD DROP", *forwarding("%i", "eth0", subnet), nat]
+    if role == "second":
+        exit_config = interface(f"{second}/30", PORTS[role]) + hooks(firewall)
+        exit_config += peer(other_key, f"{first}/32, {subnet}")
+        return {"10-exit.conf": "\n".join(exit_config) + "\n"}
+
+    outbound = interface(f"{first}/30") + ["Table = off"]
+    outbound += peer(other_key, "0.0.0.0/0")
+    outbound += [f"Endpoint = {config['second']['endpoint']}:{PORTS['second']}",
+                 "PersistentKeepalive = 25"]
+    inbound = interface(f"{subnet.network_address + 1}/{subnet.prefixlen}", PORTS[role])
+    mark = "0x40000000/0x40000000"
+    match = ("iptables -t mangle -A PREROUTING -i %i -m set "
+             f"--match-set wg_direct_v4 dst -j MARK --set-xmark {mark}")
+    direct = f"ip -4 rule add pref 9990 iif %i fwmark {mark} lookup main"
+    cascade = "ip -4 rule add pref 10000 iif %i lookup 51820"
+    route = "ip -4 route replace default dev 10-out table 51820"
+    inbound += hooks(firewall + forwarding("%i", "10-out", subnet))
+    inbound += ["PostUp = /usr/local/sbin/refresh-ipset startup",
+                "PostUp = " + route, "PostUp = " + match,
+                "PostUp = " + direct, "PostUp = " + cascade,
+                "PostDown = " + cascade.replace(" add ", " del "),
+                "PostDown = " + direct.replace(" add ", " del "),
+                "PostDown = " + match.replace(" -A ", " -D "),
+                "PostDown = " + route.replace(" replace ", " del "),
+                "PostDown = ipset destroy wg_direct_v4"]
+    for client in config["clients"]:
+        allowed = ", ".join(f"{address}/32" for address in client["address"])
+        inbound += peer(client["public_key"], allowed, client.get("preshared_key"))
+    return {"10-out.conf": "\n".join(outbound) + "\n",
+            "20-in.conf": "\n".join(inbound) + "\n",
+            "config/country": "\n".join(config["countries"]) + "\n",
+            "cron": (SCRIPTS / "cron").read_text()}
+
+
+def deploy(config, role):
+    other = "second" if role == "first" else "first"
+    public = key(remote(config, other, "cat /opt/wg-cascade/link.pub", capture=True))
+    files = render(config, role, public)
+    files["start.sh"] = (SCRIPTS / "start.sh").read_text().replace("@port@", str(PORTS[role]))
+    script = (SCRIPTS / "deploy.sh").read_text()
+    remote(config, role, "sh -c " + shlex.quote(script) + " deploy " + role, archive(files))
+
+
+def status(config, role):
+    command = """docker exec wg-cascade sh -ec '
+        ip -br link
+        ip -4 rule show
+        iptables -S FORWARD
+        iptables -t nat -S POSTROUTING
+        wg show all latest-handshakes | cut -f1,3
+    '"""
+    if role == "first":
+        command += """
+docker exec wg-cascade sh -ec '
+    cat /config/country
+    ipset list wg_direct_v4 -terse
+    iptables -t mangle -vnL PREROUTING
+    ip -4 route show table 51820
+'"""
+    remote(config, role, command)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=ROOT / "config.local.json")
+    parser.add_argument("action", choices=["check", "build", "deploy", "status", "refresh"])
+    parser.add_argument("role", nargs="?", choices=[*ROLES, "all"], default="all")
+    args = parser.parse_args()
+    config = load_config(args.config)
+    if args.action == "check":
+        print(f"Config OK: {len(config['clients'])} clients, countries {', '.join(config['countries'])}")
+        return
+    if args.action == "refresh":
+        require(args.role != "second", "Only the first server has a country set")
+        remote(config, "first", "docker exec wg-cascade refresh-ipset")
+        return
+    roles = ("second", "first") if args.role == "all" else (args.role,)
+    for role in roles:
+        print(f"{args.action}: {role}", flush=True)
+        {"build": build, "deploy": deploy, "status": status}[args.action](config, role)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, KeyError, TypeError, OSError, subprocess.CalledProcessError) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        sys.exit(1)

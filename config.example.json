@@ -1,0 +1,20 @@
+{
+  "countries": [],
+  "client_subnet": "",
+  "link_subnet": "",
+  "first": {
+    "ssh": "",
+    "sudo": true
+  },
+  "second": {
+    "ssh": "",
+    "sudo": false,
+    "endpoint": ""
+  },
+  "clients": [
+    {
+      "address": "",
+      "public_key": ""
+    }
+  ]
+}
