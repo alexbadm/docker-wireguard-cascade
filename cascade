@@ -3,15 +3,19 @@
 import argparse
 import base64
 import binascii
+import copy
+import fcntl
 import io
 import ipaddress
 import json
+import os
 from pathlib import Path
 import re
 import shlex
 import subprocess
 import sys
 import tarfile
+import tempfile
 
 ROOT = Path(__file__).resolve().parent
 SCRIPTS = ROOT / "scripts"
@@ -36,9 +40,12 @@ def key(value):
     return value
 
 
-def load_config(path):
+def read_config(path):
     require(path.stat().st_mode & 0o077 == 0, "Run chmod 600 on the local config")
-    config = json.loads(path.read_text())
+    return json.loads(path.read_text())
+
+
+def validate_config(config, allow_empty=False):
     require("country" not in config, "Use countries instead of country")
     countries = config.get("countries")
     require(isinstance(countries, list) and countries, "Expected a non-empty list of countries")
@@ -70,7 +77,8 @@ def load_config(path):
     config["link_subnet"] = link
     addresses = {clients.network_address, clients.broadcast_address, clients.network_address + 1}
     keys = set()
-    require(isinstance(config["clients"], list) and config["clients"], "Add at least one client")
+    require(isinstance(config["clients"], list) and (allow_empty or config["clients"]),
+            "Add at least one client")
     for client in config["clients"]:
         description = client.get("description", "")
         require(isinstance(description, str) and description.isprintable(),
@@ -138,8 +146,8 @@ def hooks(commands):
     return lines
 
 
-def interface(address, port=None):
-    lines = ["[Interface]", "PrivateKey = @server@", f"Address = {address}", "MTU = 1420"]
+def interface(address, port=None, private_key="@server@"):
+    lines = ["[Interface]", f"PrivateKey = {private_key}", f"Address = {address}", "MTU = 1420"]
     if port:
         lines.append(f"ListenPort = {port}")
     return lines
@@ -198,6 +206,62 @@ def render(config, role, other_key):
             "cron": (SCRIPTS / "cron").read_text()}
 
 
+def add_client(path, name, comment=None):
+    require(name and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,14}", name),
+            "Expected a client name of 1–15 ASCII letters, digits, underscores or hyphens, "
+            "starting with a letter or digit")
+    description = name if comment is None else comment
+    require(description.isprintable() and description.strip(), "Expected a non-empty single-line comment")
+    path = path.resolve()
+    output = path.parent / "clients" / f"{name}.conf"
+    # Lock the directory so concurrent writers share the lock across config replacements.
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        original = read_config(path)
+        config = validate_config(copy.deepcopy(original), allow_empty=True)
+        clients = config["clients"]
+        require(not any(c.get("description", "").strip().lower() == name.lower() for c in clients),
+                "Client name already exists")
+        require(not output.exists() and not output.is_symlink(), f"File already exists: {output}")
+        used = {address for client in clients for address in client["address"]}
+        hosts = config["client_subnet"].hosts()
+        next(hosts)  # Reserved for 20-in.
+        address = next((str(host) for host in hosts if str(host) not in used), None)
+        require(address, "No free client addresses")
+
+        server = key(remote(config, "entry", "docker exec wg-cascade wg show 20-in public-key",
+                            capture=True))
+        private = key(remote(config, "entry", "docker exec wg-cascade wg genkey", capture=True))
+        public = key(remote(config, "entry", "docker exec -i wg-cascade wg pubkey",
+                            (private + "\n").encode(), capture=True))
+        lines = interface(f"{address}/32", private_key=private)
+        lines += peer(server, "0.0.0.0/0")
+        lines.append(f"Endpoint = {config['entry']['host_public_ip']}:{PORTS['entry']}")
+
+        # Preserve the original JSON values, including single-address strings.
+        original["clients"].append({"address": address, "description": description, "public_key": public})
+        validate_config(copy.deepcopy(original))
+        updated = json.dumps(original, indent=2, ensure_ascii=False) + "\n"
+        output.parent.mkdir(mode=0o700, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=path.parent) as temp:
+            staged_config = Path(temp) / "config.json"
+            staged_client = Path(temp) / "client.conf"
+            for file, contents in ((staged_config, updated), (staged_client, "\n".join(lines) + "\n")):
+                descriptor = os.open(file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(descriptor, "w") as stream:
+                    stream.write(contents)
+            os.link(staged_client, output)
+            try:
+                os.replace(staged_config, path)
+            except OSError:
+                output.unlink()
+                raise
+    finally:
+        os.close(directory)
+    print(f"Added {name} ({address}) to {path}\nClient config: {output}")
+
+
 def deploy(config, role):
     other = "exit" if role == "entry" else "entry"
     public = key(remote(config, other, "cat /opt/wg-cascade/link.pub", capture=True))
@@ -229,20 +293,29 @@ docker exec wg-cascade sh -ec '
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=ROOT / "config.local.json")
-    parser.add_argument("action", choices=["check", "build", "deploy", "status", "refresh"])
-    parser.add_argument("role", nargs="?", choices=[*ROLES, "all"], default="all")
+    parser.add_argument("action", choices=["check", "build", "deploy", "status", "refresh", "add-client"])
+    parser.add_argument("target", nargs="?", help="server role or client name for add-client")
+    parser.add_argument("--comment", help="single-line client description for add-client (default: client name)")
     args = parser.parse_args()
-    config = load_config(args.config)
+    if args.action == "add-client":
+        add_client(args.config, args.target, args.comment)
+        return
+    if args.comment is not None:
+        parser.error("--comment is only supported with add-client")
+    role = args.target or "all"
+    if role not in (*ROLES, "all"):
+        parser.error("Expected entry, exit or all")
+    config = validate_config(read_config(args.config))
     if args.action == "check":
         print(f"Config OK: {len(config['clients'])} clients, countries {', '.join(config['countries'])}")
         for role in ROLES:
             print(f"{role}.host_public_ip: {config[role]['host_public_ip']}")
         return
     if args.action == "refresh":
-        require(args.role != "exit", "Only the entry server has a country set")
+        require(role != "exit", "Only the entry server has a country set")
         remote(config, "entry", "docker exec wg-cascade refresh-ipset")
         return
-    roles = ("exit", "entry") if args.role == "all" else (args.role,)
+    roles = ("exit", "entry") if role == "all" else (role,)
     for role in roles:
         print(f"{args.action}: {role}", flush=True)
         {"build": build, "deploy": deploy, "status": status}[args.action](config, role)
